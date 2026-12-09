@@ -5,12 +5,16 @@ on:
     branches:
       - main
     paths:
-      - 'LyrGig*.zip'
+      - '*.zip'
       - '.github/workflows/android.yml'
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: lyrgig-build
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -20,14 +24,68 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Extract LyrGig
+      - name: Find latest ZIP
         run: |
-          ZIP=$(ls -t LyrGig*.zip | head -n 1)
-          mkdir -p source
-          unzip -q "$ZIP" -d source
+          python3 - <<'PY'
+          import pathlib, subprocess, zipfile
 
-      - name: Setup Java 17
+          candidates = []
+          for p in pathlib.Path('.').glob('*.zip'):
+              with zipfile.ZipFile(p) as z:
+                  if not any(n.endswith('app/build.gradle.kts')
+                             for n in z.namelist()):
+                      continue
+              stamp = subprocess.check_output(
+                  ['git', 'log', '-1', '--format=%ct', '--', str(p)],
+                  text=True
+              ).strip()
+              candidates.append((int(stamp or 0), str(p)))
+
+          if not candidates:
+              raise SystemExit('No Android source ZIP found')
+
+          _, archive = max(candidates)
+          print('Selected:', archive)
+
+          with zipfile.ZipFile(archive) as z:
+              z.extractall('source')
+          PY
+
+          APP=$(find source -path '*/app/build.gradle.kts' -print -quit)
+          test -n "$APP"
+          ROOT=$(dirname "$(dirname "$APP")")
+          echo "PROJECT_DIR=$ROOT" >> "$GITHUB_ENV"
+
+      - name: Automatic version
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re
+
+          p = pathlib.Path(os.environ['PROJECT_DIR']) / 'app/build.gradle.kts'
+          s = p.read_text()
+
+          code = 10000 + int(os.environ['GITHUB_RUN_NUMBER'])
+
+          s = re.sub(
+              r'versionCode\s*=\s*\d+',
+              f'versionCode = {code}',
+              s
+          )
+
+          s = re.sub(
+              r'versionName\s*=\s*"[^"]*"',
+              f'versionName = "1.{code}"',
+              s
+          )
+
+          p.write_text(s)
+          print('Version:', code)
+          PY
+
+      - name: Setup Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -36,7 +94,7 @@ jobs:
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
 
-      - name: Install Android SDK
+      - name: Install SDK
         run: |
           sdkmanager "platforms;android-35" "build-tools;35.0.0"
 
@@ -45,37 +103,51 @@ jobs:
         with:
           gradle-version: '8.9'
 
+      - name: Verify permanent signing key
+        run: |
+          test -f "$PROJECT_DIR/app/stable-debug.keystore"
+
       - name: Download Sherpa ONNX
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir -p source/app/libs
+          mkdir -p "$PROJECT_DIR/app/libs"
 
-          URL=$(gh api repos/k2-fsa/sherpa-onnx/releases/latest \
-            --jq '.assets[] | select(.name | test("^sherpa-onnx.*\\.aar$")) | .browser_download_url' \
-            | head -n 1)
+          TARGET="$PROJECT_DIR/app/libs/sherpa-onnx.aar"
 
-          test -n "$URL"
+          if [ ! -s "$TARGET" ]; then
+            URL=$(gh api repos/k2-fsa/sherpa-onnx/releases/latest \
+              --jq '.assets[] | select(.name | test("^sherpa-onnx.*\\.aar$")) | .browser_download_url' \
+              | head -n 1)
 
-          curl -fL --retry 3 "$URL" \
-            -o source/app/libs/sherpa-onnx.aar
+            test -n "$URL"
 
-          unzip -t source/app/libs/sherpa-onnx.aar
+            curl -fL --retry 3 "$URL" -o "$TARGET"
+          fi
 
-      - name: Build LyrGig APK
-        working-directory: source
+          unzip -t "$TARGET"
+
+      - name: Build APK
         run: |
+          cd "$PROJECT_DIR"
           gradle assembleDebug --no-daemon --stacktrace
 
       - name: Prepare APK
         run: |
           mkdir -p output
-          cp source/app/build/outputs/apk/debug/app-debug.apk \
+
+          cp "$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk" \
             output/LyrGig.apk
 
-      - name: Upload LyrGig APK
+      - name: Verify APK signature
+        run: |
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" \
+            verify --print-certs output/LyrGig.apk
+
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: LyrGig
           path: output/LyrGig.apk
           retention-days: 14
+          
